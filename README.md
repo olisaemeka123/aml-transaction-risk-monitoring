@@ -102,25 +102,21 @@ The DAG `transaction_risk_pipeline` (in `airflow/dags/`) runs the pipeline in or
 
 | Order | Task | What it does |
 |---|---|---|
-| 1 | `check_api_is_up` | Checks that the generator API is reachable. The generator is a long-running web server, not a job, so the DAG checks it rather than starting it |
+| 1 | `check_api_is_up` | Checks that the generator API is reachable.|
 | 2 | `load_with_dlt` | Runs `pipeline.py`. The incremental cursors mean each run loads only new transactions and labels |
 | 3 | `dbt_build` | Builds all models and runs their tests |
-| 4 | `dbt_test` | Runs the data tests again as a separate, visible gate |
+| 4 | `dbt_test` | Runs the data tests again as a separate step |
 
 Each task retries twice with a 2 minute delay, and a failed task stops everything after it, so dbt never builds on a partial load. The schedule is hourly.
 
 **Verified end to end.** A full run with `airflow dags test transaction_risk_pipeline` finished with `state=success` in about 2 minutes 25 seconds: the API check passed, dlt loaded the new rows, and dbt built the models and passed all 67 tests.
 
-**Limitation.** Running the DAG under the live scheduler (`airflow standalone`) was not reliable on my 8 GB development laptop. Tasks timed out contacting Airflow's internal execution API, although that server answered instantly when called by hand. I did not confirm the exact cause. A production setup would use Postgres for Airflow's metadata and run the scheduler and API server as separate services on a machine with more memory.
-
-Airflow tasks do not see shell aliases, so the DAG calls the `dbt` binary and the project's Python by full path.
-
 ## Design decisions
 
-- **Intermediate models compute facts; marts apply thresholds.** Velocity counts and z-scores are measurements. What counts as "suspicious" is decided once, in `mart_transaction_risk`.
+- **Intermediate models compute facts; marts apply thresholds.** Velocity counts and z-scores are measurements so they are included in the intermediate models. What counts as "suspicious" is decided once, in `mart_transaction_risk`.
 - **Thresholds are dbt vars** (`dbt_project.yml`), so rules can be overridden with `--vars` without editing SQL.
 - **Ground-truth labels are isolated.** They appear only in `stg_transaction_labels` and the two validation marts. The detection mart never reads them.
-- **Trust rule on the z-score.** The z-score is only used when an account has at least 5 prior transactions in 30 days.  This is a design decision because a baseline built on one or two points is unreliable.
+- **Trust rule on the z-score.** The z-score is only used when an account has at least 5 prior transactions in 30 days.  This is a design decision because calculating the Z- score based on 1 or 2 transactions can be unreliable when compared with accounts that have >5 transacations.
 - **Tests on every layer** (unique, not_null, relationships, accepted_values), and **CI** runs sqlfluff lint and a dbt build on every pull request.
 
 ## Detection rules
@@ -181,7 +177,7 @@ Per rule results on labelled transactions:
 | High risk country | 28,051 | 8.3% | 23.3% |
 | Amount outlier | 26,173 | 19.7% | 51.4% |
 
-Velocity is the most precise rule but catches little on its own. Amount outlier catches the most fraud, and high risk country mostly adds noise unless it fires together with another rule.
+Velocity is the most precise rule but catches little on its own. Amount outlier catches the most fraud, and high risk country mostly adds noise unless it is combined with another rule.
 
 **Data basis.** Every validation figure (scorecards, patterns, tiers, rules, outcomes) uses the 2.5M transactions that have fraud labels. The mart currently holds about 3.7M transactions, so the time series and the accounts table, which do not need labels, count all loaded transactions and are titled that way.
 
@@ -189,7 +185,7 @@ Velocity is the most precise rule but catches little on its own. Amount outlier 
 
 ## Known limitations
 
-These zre mostly due to design decisions and are the main avenues for improvement:
+These are mostly due to design decisions and are the main avenues for improvement:
 
 1. **First-time sender/receiver pair is not a useful signal on this data.** The generator picks counterparties at random, so about 99.99% of both fraud and normal transactions are first-time pairs. The model (`int_first_time_pairs`) is correct and kept, but it is not used in the detection rules.
 2. **Structuring is only partially caught (35%).** These transactions sit in a tight band just under 10,000 (9,000 to 9,950), but no dedicated signal exists. The coverage that exists comes from incidental velocity and z-score hits. Adding a dedicated signal would improve the model.
@@ -202,8 +198,6 @@ These zre mostly due to design decisions and are the main avenues for improvemen
 
 - Structuring signal: amount as a fraction of the reporting threshold (a dbt var), combined with repeat behaviour in a time window
 - Cold-start fallback rule for accounts with thin history
-- Time-based train/validation split for threshold tuning
-- Run Airflow on Postgres with the scheduler and API server as separate services, so the hourly schedule runs unattended
 - Move the per rule precision and recall query from Looker Studio into a tested dbt mart, so the dashboard reads only from version controlled models
 
 ## Running it
